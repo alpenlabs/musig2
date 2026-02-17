@@ -14,13 +14,10 @@ pub trait BinaryEncoding: Sized {
     fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError<Self>>;
 }
 
-/// Implements various binary encoding traits for both fixed or
-/// variable-length encoded data structures.
-///
-/// Use this macro by first implementing [`BinaryEncoding`] on a type,
-/// and then invoking `impl_encoding_traits` on the type.
-macro_rules! impl_encoding_traits {
-    // Fixed length encoding
+/// Internal helper: implements all fixed-length encoding traits *except*
+/// `serde::Deserialize`, which differs depending on whether a
+/// `$max_byte_len` is specified.
+macro_rules! impl_fixed_encoding_common {
     ($typename:ty, $byte_len:expr $(, $max_byte_len:expr)?) => {
         /// assert that $typename implements `BinaryEncoding`
         const _: () = {
@@ -150,23 +147,55 @@ macro_rules! impl_encoding_traits {
                 serdect::array::serialize_hex_lower_or_bin(&bytes, serializer)
             }
         }
+    };
+}
+
+/// Implements various binary encoding traits for both fixed or
+/// variable-length encoded data structures.
+///
+/// Use this macro by first implementing [`BinaryEncoding`] on a type,
+/// and then invoking `impl_encoding_traits` on the type.
+macro_rules! impl_encoding_traits {
+    // Fixed-length encoding (exact size: serialized length == deserialized buffer length).
+    // Uses `serdect::array` for both serialization and deserialization so that
+    // non-human-readable binary formats like postcard roundtrip correctly.
+    ($typename:ty, $byte_len:expr) => {
+        impl_fixed_encoding_common!($typename, $byte_len);
 
         #[cfg(any(test, feature = "serde"))]
         impl<'de> serde::Deserialize<'de> for $typename {
             /// Deserializes this type from a byte array or a hex
             /// string, depending on the human-readability of the data format.
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                #[allow(unused_mut, unused_variables)]
                 let mut buffer = [0u8; $byte_len];
+                serdect::array::deserialize_hex_or_bin(&mut buffer, deserializer)?;
+                <$typename>::from_bytes(&buffer).map_err(|_| {
+                    serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Bytes(&buffer),
+                        &concat!("a byte array representing ", stringify!($typename)),
+                    )
+                })
+            }
+        }
+    };
 
-                // Used for a type like SecNonce where we need to accept a longer encoding
-                // and throw away the unused bytes.
-                $(let mut buffer = [0u8; $max_byte_len];)?
+    // Fixed-length encoding with a larger deserialization buffer (e.g. SecNonce
+    // serializes as `$byte_len` bytes but may be deserialized from up to
+    // `$max_byte_len` bytes). Uses `serdect::slice` for deserialization so that
+    // the returned slice can be shorter than the buffer.
+    ($typename:ty, $byte_len:expr, $max_byte_len:expr) => {
+        impl_fixed_encoding_common!($typename, $byte_len, $max_byte_len);
 
+        #[cfg(any(test, feature = "serde"))]
+        impl<'de> serde::Deserialize<'de> for $typename {
+            /// Deserializes this type from a byte array or a hex
+            /// string, depending on the human-readability of the data format.
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let mut buffer = [0u8; $max_byte_len];
                 let bytes = serdect::slice::deserialize_hex_or_bin(&mut buffer, deserializer)?;
                 <$typename>::from_bytes(bytes).map_err(|_| {
                     serde::de::Error::invalid_value(
-                        serde::de::Unexpected::Bytes(&bytes),
+                        serde::de::Unexpected::Bytes(bytes),
                         &concat!("a byte array representing ", stringify!($typename)),
                     )
                 })
@@ -178,9 +207,7 @@ macro_rules! impl_encoding_traits {
     ($typename:ty) => {
         /// assert that $typename implements `BinaryEncoding`
         const _: () = {
-            fn __(
-                x: $typename,
-            ) -> impl BinaryEncoding<Serialized = Vec<u8>> {
+            fn __(x: $typename) -> impl BinaryEncoding<Serialized = Vec<u8>> {
                 x
             }
         };
